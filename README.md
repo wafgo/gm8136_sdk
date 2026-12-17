@@ -96,7 +96,7 @@ What is strange about the gm8136 is that the nsboot seems to locate the offset o
 ![gm8136_memory_map](images/gm8136_memory_map.png "memory map of the gm8136")
 
 
-When i first saw this picture i was sure that nsboot is broken and will never work this way, because ROM is mapped at address 0. In the next step i build u-boot from source and analyzed the elf to find where U-Boot is linked. To my surprise this was the result:
+When i first saw this picture i was sure that nsboot is broken and will never work this way, because ROM is mapped at address 0 (spoiler: the picture shows the address map directly after reset, before the remap, see below). In the next step i build u-boot from source and analyzed the elf to find where U-Boot is linked. To my surprise this was the result:
 
 ```bash
 local@BHL8MFDW:~/devel/github/gm8136_sdk/Software/Embedded_Linux/source/u-boot-2013.01$ readelf -S u-boot
@@ -136,7 +136,7 @@ Key to Flags:
   y (purecode), p (processor specific)
 ```
 
-As U-Boot is also linked at Address 0, I can be sure that nsboot is OK and that i miss something. The only solution to this i can think of is that **nsboot** does some kind of DRAM remap to address 0 before loading it at this address. In **head.S** I found that one of the first tasks of the loader is the remapping, as you can see below:
+As U-Boot is also linked at Address 0, I can be sure that nsboot is OK and that i miss something. The solution is that **nsboot** does a DRAM remap to address 0 before loading U-Boot at this address. In **head.S** I found that one of the first tasks of the loader is the remapping, as you can see below:
 
 ```assembly
 init_bus:
@@ -170,9 +170,34 @@ init_bus:
 
 ```
 
-The chip seem to have some peripheral mapped at **REG_AXIC_BASE = 0x9A600000** which can remap AXI slaves. Eventhough it is not mentioned with a single word in the chip manual (or any other official ARM IP manual I was able to find). I assume from the comments that AXI slave 3 and 4, which seems to be at Bitposition 16 and 19 at offset **AXIC_REMAP=0x130** of the AXI Controller IP, are responsible to map DDR Rank 1 and 2 512 MB down the original mapping (does this make any sense -> i am not sure about that). 
+The chip has a bus interconnect controller mapped at **REG_AXIC_BASE = 0x9A600000** (and AHB bus controllers, e.g. **REG_AHBC_1_BASE = 0x92B00000**). These are **Faraday** IP blocks (Grain Media is a Faraday spin-off), not ARM IP. This is why they are not described in any ARM manual. Note that `board.h` defines both an `AHBC_REMAP = 0x88` (the remap register of the Faraday FTAHBC020 AHB controller) and an `AXIC_REMAP = 0x130` (the same for the AXI controller).
 
-What i am quite sure about is that this **writing of 0x00090000 to address 0x9A600130** is responsible that U-Boot is able to be loaded and run from Address 0, eventhough it is marked as ROM in the memory map. As the gm8135 is able to address 1GB of DRAM and the available memory space marked in the memory map is just 512MB i am quite sure that this dram remapping is implemented in the ARM9 core eventhough i did not find any information about an official IP-Core from ARM with this functionality.
+`init_bus` does **two different writes**, which must not be mixed up:
+
+| Value        | Address                                  | Meaning |
+|--------------|------------------------------------------|---------|
+| `0x9`        | `0x9A600130` (`REG_AXIC_BASE + AXIC_REMAP`) | The actual **remap** (bits 0 and 3; the comment calls them "slave3 & slave4"; the exact meaning of each bit is unknown) |
+| `0x00090000` | `0x92B00000` (`REG_AHBC_1_BASE + 0x00`)  | Not a remap: slave window config of AHB controller 1 (base 0, size 512 MB) |
+
+The register format of these slave windows can be derived from the `#if 0` block above (`REG_AXIC_BASE + 0x24` / `+ 0x28`): **bits [31:20] are the base address, bits [19:16] a size code with size = 2^n MB** (8 = 256 MB, 9 = 512 MB). So `0x00080000` is a 256 MB window at `0x0000_0000` (ROM) and `0x20080000` a 256 MB window at `0x2000_0000` (DDR), exactly matching the memory map picture. `0x00090000` written to AHBC 1 means "base 0, 512 MB", i.e. probably the AHB side (DMA masters etc.) also sees the DDR at address 0 after the remap.
+
+### Why U-Boot can run from address 0
+
+The memory map picture shows the **pre-remap (reset) view** of the address space. This is the classic Faraday remap scheme (known since the A320 platforms):
+
+1. After reset the ARM926EJ-S fetches its first instruction from address 0 (or `0xFFFF0000` with high vectors). So the boot ROM has to be mapped at address 0.
+2. The bootrom loads nsboot into the SRAM at `0x92000000` and jumps there.
+3. nsboot writes the remap register of the AXI controller (`0x9` to `0x9A600130`). From now on the **DDR window is mapped at address 0**, and the ROM is moved away or hidden. Doing this before the DDR controller is initialized is fine, because it only changes the address decoding. The code runs from the SRAM and is not affected.
+4. nsboot initializes the DDR and copies U-Boot to `LOAD_ADDR = 0x0` (see `entry.c`), which is now DRAM.
+
+The remap is therefore a feature of the **bus interconnect**, not of the ARM926 core (which has no remap functionality at all; it only supports the high vectors bit). The reason for the remap is that the OS wants RAM at address 0 to place its own exception vector table there.
+
+All software after nsboot assumes the DDR at physical address 0:
+
+- U-Boot: `PHYS_SDRAM 0x00000000` in `include/configs/gm8136.h`
+- Linux: `CPU_MEM_PA_BASE 0x0` in `arch/arm/mach-GM/include/mach/platform-GM8136/platform_io.h`
+
+Also note that the link address of U-Boot only matters until relocation: U-Boot 2013.01 relocates itself to the end of the DRAM (`relocate_code` in `arch/arm/cpu/arm926ejs/start.S`, with fixups from `.rel.dyn`). `CONFIG_SYS_TEXT_BASE` only has to match the address nsboot loads U-Boot to.
 
 
 ## U-Boot
